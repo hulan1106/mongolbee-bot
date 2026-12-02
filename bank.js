@@ -3,7 +3,10 @@
 // Flow:
 //  - Gmail Apps Script posts each real TDB deposit to /webhook/bank  -> addDeposit / onDeposit
 //  - Customer sends a screenshot                                      -> handleScreenshot
-//  - A screenshot only counts if it matches a real, unclaimed deposit (same amount, close in time).
+//  - A screenshot only counts if it matches a real, unclaimed deposit: same amount, the deposit
+//    arrived after the customer pressed "Дансаар шилжүүлэх", and the MINUTE on the receipt is close
+//    to the minute of the bank email. The hour and the date are ignored on purpose, because phones
+//    in other time zones (western Mongolia, abroad) show a different hour.
 //  - If the bank email hasn't arrived yet, the customer is put on a waiting list and is
 //    served automatically as soon as the matching deposit arrives.
 //
@@ -27,8 +30,11 @@ const ACCOUNT_DIGITS = (process.env.RECEIPT_ACCOUNT_DIGITS || "416075929,4003312
 const OWNER_PSID = process.env.OWNER_PSID || ""; // optional: your own Messenger ID for alerts
 
 const MIN = 60 * 1000;
-const TOLERANCE_MS = Number(process.env.TIME_TOLERANCE_MIN || 10) * MIN; // receipt time vs email time
-const MAX_RECEIPT_AGE_MS = Number(process.env.MAX_RECEIPT_AGE_MIN || 60) * MIN; // reject old screenshots
+const TOLERANCE_MS = Number(process.env.TIME_TOLERANCE_MIN || 10) * MIN; // used only when a receipt has no time
+// Minute-of-hour on the receipt vs minute-of-hour of the bank email (0-30). The hour is ignored.
+const MINUTE_TOLERANCE = Number(process.env.MINUTE_TOLERANCE || 10);
+// A deposit may be this much earlier than the moment the customer pressed the bank button.
+const PENDING_SLACK_MS = Number(process.env.PENDING_SLACK_MIN || 5) * MIN;
 const WAIT_EXPIRY_MS = 60 * MIN;
 const PENDING_EXPIRY_MS = 48 * 60 * MIN;
 const DEPOSIT_KEEP_MS = 7 * 24 * 60 * MIN;
@@ -78,20 +84,52 @@ function addDeposit({ id, amount, receivedAt }) {
   return true;
 }
 
-// Finds the closest unclaimed deposit and claims it. Synchronous on purpose,
+// Minute of the hour (0-59). Mongolia is UTC+8 (a whole-hour offset), so the UTC minute
+// is the same as the local minute.
+function minuteOf(ms) {
+  return new Date(ms).getUTCMinutes();
+}
+
+// Distance between two minutes of the hour, going around the clock: 58 and 02 are 4 apart.
+function minuteGap(a, b) {
+  const d = Math.abs(a - b) % 60;
+  return Math.min(d, 60 - d);
+}
+
+// Finds the best unclaimed deposit and claims it. Synchronous on purpose,
 // so two requests can never claim the same deposit.
+//
+// A deposit must (1) have the exact amount, (2) have arrived after the customer asked to pay
+// by bank transfer (minus a little slack), and (3) when the receipt shows a time, have the same
+// minute of the hour as the receipt (within MINUTE_TOLERANCE). Hour and date are NOT compared.
 function claimDeposit(entry) {
   const s = load();
-  const ref = entry.receiptAt ?? entry.createdAt;
-  const tol = entry.receiptAt ? TOLERANCE_MS : TOLERANCE_MS * 3; // no time on receipt -> looser
+
+  let receiptMinute = null;
+  if (Number.isInteger(entry.receiptMinute)) receiptMinute = entry.receiptMinute;
+  else if (entry.receiptAt) receiptMinute = minuteOf(entry.receiptAt); // entries saved before this change
+
+  const earliest = (entry.pendingAt ?? entry.createdAt - 60 * MIN) - PENDING_SLACK_MS;
+
   let best = null;
-  let bestDiff = Infinity;
+  let bestScore = null;
   for (const d of Object.values(s.deposits)) {
     if (d.claimedBy || d.amount !== entry.amount) continue;
-    const diff = Math.abs(d.receivedAt - ref);
-    if (diff <= tol && diff < bestDiff) {
+    if (d.receivedAt < earliest) continue;
+
+    const nearNow = Math.abs(d.receivedAt - entry.createdAt);
+    let gap = 0;
+    if (receiptMinute !== null) {
+      gap = minuteGap(minuteOf(d.receivedAt), receiptMinute);
+      if (gap > MINUTE_TOLERANCE) continue;
+    } else if (nearNow > TOLERANCE_MS * 3) {
+      continue; // no time on the receipt -> the deposit must be recent
+    }
+
+    const score = [gap, nearNow];
+    if (!bestScore || score[0] < bestScore[0] || (score[0] === bestScore[0] && score[1] < bestScore[1])) {
       best = d;
-      bestDiff = diff;
+      bestScore = score;
     }
   }
   if (!best) return null;
@@ -150,11 +188,14 @@ async function extractReceipt(imageUrl) {
   return JSON.parse(m[0]);
 }
 
-// Receipt times are Mongolian local time (UTC+8).
-function parseReceiptTime(dt) {
+// Only the MINUTE of the receipt time is used. The hour and the date depend on the time zone of the
+// customer's phone, so they are ignored. Returns 0-59, or null if there is no usable time.
+function parseReceiptMinute(dt) {
   if (!dt) return null;
-  const t = new Date(String(dt).trim().replace(" ", "T") + ":00+08:00").getTime();
-  return Number.isNaN(t) ? null : t;
+  const m = String(dt).match(/(\d{1,2}):(\d{2})/);
+  if (!m) return null;
+  const minute = Number(m[2]);
+  return minute >= 0 && minute <= 59 ? minute : null;
 }
 
 // ---------- helpers ----------
@@ -237,13 +278,11 @@ async function handleScreenshot({ senderId, imageUrl, req }) {
     return;
   }
 
-  // Receipt must be recent (stops reuse of old screenshots).
-  const receiptAt = parseReceiptTime(receipt.datetime);
+  // Only the minute on the receipt is used (hour/date depend on the customer's time zone).
+  // Old screenshots can't be reused: the deposit has to be unclaimed and newer than the moment
+  // the customer pressed "Дансаар шилжүүлэх".
+  const receiptMinute = parseReceiptMinute(receipt.datetime);
   const now = Date.now();
-  if (receiptAt && (now - receiptAt > MAX_RECEIPT_AGE_MS || receiptAt - now > TOLERANCE_MS)) {
-    await msg.sendText(senderId, "Энэ баримт хуучин эсвэл цаг нь таарахгүй байна. Саяхан хийсэн гүйлгээний баримтыг илгээнэ үү.");
-    return;
-  }
 
   // Which product? Prefer the one they picked, otherwise match by price.
   const amount = Number(receipt.amount_mnt);
@@ -259,7 +298,7 @@ async function handleScreenshot({ senderId, imageUrl, req }) {
     return;
   }
 
-  const entry = { senderId, productKey, amount, receiptAt, createdAt: now };
+  const entry = { senderId, productKey, amount, receiptMinute, pendingAt: pending.createdAt, createdAt: now };
 
   // Save on the waiting list FIRST, so a deposit arriving right now can't be missed.
   const s = load();
